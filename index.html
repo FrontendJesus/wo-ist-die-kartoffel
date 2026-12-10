@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<title>Wo ist die Kartoffel?</title>
+<style>
+  html, body { margin: 0; background: #c0c0c0; font-family: "Comic Sans MS", "Comic Sans", cursive; }
+  #wrap { width: 960px; margin: 20px auto; border: 3px solid #000; background: #fff; box-shadow: 6px 6px 0 #808080; }
+  canvas { display: block; cursor: pointer; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="960" height="600"></canvas>
+</div>
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+
+const LEVELS = [
+  { cups: 2, swaps: 4,  dur: 650 },
+  { cups: 3, swaps: 7,  dur: 480 },
+  { cups: 4, swaps: 11, dur: 360 },
+  { cups: 5, swaps: 16, dur: 260 },
+  { cups: 6, swaps: 26, dur: 170 },
+];
+
+let level = 0;
+let state = 'title'; // title, intro, lowering, shuffling, guess, reveal, win
+let cups = [];       // {slot, x, y, lift}
+let potatoCup = 0;
+let swapQueue = [], curSwap = null;
+let picked = -1, correct = false;
+let stateT = 0;
+let buttons = [];
+let particles = [];
+let mouse = { x: 0, y: 0 };
+
+const CUP_Y = 380;
+
+function slotX(slot, n) {
+  const gap = Math.min(170, 800 / n);
+  return W / 2 + (slot - (n - 1) / 2) * gap;
+}
+
+// --- deterministic wobble for the "hand drawn" look ---
+function wob(seed) { const s = Math.sin(seed * 12.9898) * 43758.5453; return (s - Math.floor(s)) * 2 - 1; }
+
+function line(pts, fill, stroke = '#000', lw = 3, close = true) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  if (close) ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+
+function blob(cx, cy, rx, ry, fill, seed = 1, stroke = '#000') {
+  const pts = [];
+  for (let i = 0; i < 18; i++) {
+    const a = i / 18 * Math.PI * 2;
+    const j = 1 + wob(seed + i) * 0.06;
+    pts.push([cx + Math.cos(a) * rx * j, cy + Math.sin(a) * ry * j]);
+  }
+  line(pts, fill, stroke);
+}
+
+function text(t, x, y, size, color = '#000', align = 'center') {
+  ctx.font = `bold ${size}px "Comic Sans MS", cursive`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(t, x, y);
+}
+
+// --- Wedge (Kartoffelspalte) ---
+function drawWedge(x, y, s = 1, rot = 0) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot); ctx.scale(s, s);
+  // skin (brown back) + yellow cut face
+  line([[-38, 12], [-30, -6], [0, -18], [32, -10], [40, 8], [0, 16]], '#8B5A2B');
+  line([[-34, 10], [-26, -2], [0, -12], [28, -6], [36, 8], [0, 12]], '#FFD800', '#000', 2);
+  ctx.fillStyle = '#ff9900';
+  [[-12, 2], [8, -2], [20, 4], [-22, 6]].forEach(([a, b]) => ctx.fillRect(a, b, 4, 3));
+  ctx.restore();
+}
+
+// --- metal cup ---
+function drawCup(x, y, seed, highlight) {
+  const w1 = 46, w2 = 62, h = 120;
+  const p = (a, b, k) => [a + wob(seed + k) * 2, b + wob(seed + k + 50) * 2];
+  line([p(x - w1, y - h, 1), p(x + w1, y - h, 2), p(x + w2, y, 3), p(x - w2, y, 4)], highlight ? '#d8d8ff' : '#a8a8b0');
+  // shiny stripes, paint style
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(x - 30, y - h + 12, 9, h - 24);
+  ctx.fillStyle = '#e0e0e0';
+  ctx.fillRect(x - 15, y - h + 12, 5, h - 24);
+  ctx.fillStyle = '#6a6a72';
+  ctx.fillRect(x + 28, y - h + 15, 10, h - 25);
+  // rim
+  line([p(x - w2 - 6, y - 4, 5), p(x + w2 + 6, y - 4, 6), p(x + w2 + 6, y + 8, 7), p(x - w2 - 6, y + 8, 8)], '#909098');
+  // top
+  blob(x, y - h, w1, 9, '#c8c8d0', seed + 9);
+}
+
+function drawBackground() {
+  ctx.fillStyle = '#00ffff'; ctx.fillRect(0, 0, W, H);
+  // sun
+  blob(860, 80, 50, 50, '#ffff00', 3);
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
+  for (let i = 0; i < 10; i++) {
+    const a = i / 10 * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(860 + Math.cos(a) * 60, 80 + Math.sin(a) * 60);
+    ctx.lineTo(860 + Math.cos(a) * 85, 80 + Math.sin(a) * 85);
+    ctx.stroke();
+  }
+  // clouds
+  [[120, 70], [330, 110]].forEach(([cx, cy], i) => {
+    blob(cx, cy, 50, 22, '#fff', 20 + i);
+    blob(cx + 40, cy - 12, 35, 20, '#fff', 30 + i);
+  });
+  // table
+  line([[0, 300], [W, 300], [W, H], [0, H]], '#c86400');
+  ctx.strokeStyle = '#7a3c00'; ctx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    ctx.beginPath(); ctx.moveTo(0, 330 + i * 50 + wob(i) * 8); ctx.lineTo(W, 320 + i * 52 + wob(i + 7) * 8); ctx.stroke();
+  }
+}
+
+function addButton(label, x, y, w, h, cb) {
+  const hover = mouse.x > x - w / 2 && mouse.x < x + w / 2 && mouse.y > y - h / 2 && mouse.y < y + h / 2;
+  line([[x - w / 2, y - h / 2], [x + w / 2, y - h / 2], [x + w / 2, y + h / 2], [x - w / 2, y + h / 2]], hover ? '#ffff00' : '#ff00ff', '#000', 4);
+  text(label, x, y + 2, 28);
+  buttons.push({ x: x - w / 2, y: y - h / 2, w, h, cb });
+}
+
+// --- game flow ---
+function setupLevel() {
+  const L = LEVELS[level];
+  cups = [];
+  for (let i = 0; i < L.cups; i++) cups.push({ slot: i, x: slotX(i, L.cups), y: CUP_Y, lift: 1 });
+  potatoCup = Math.floor(Math.random() * L.cups);
+  swapQueue = [];
+  for (let i = 0; i < L.swaps; i++) {
+    let a = Math.floor(Math.random() * L.cups), b;
+    do { b = Math.floor(Math.random() * L.cups); } while (b === a);
+    swapQueue.push([a, b]); // slots
+  }
+  picked = -1;
+  state = 'intro'; stateT = performance.now();
+}
+
+function cupAtSlot(s) { return cups.findIndex(c => c.slot === s); }
+
+function startShuffle() { state = 'lowering'; stateT = performance.now(); }
+
+function update(now) {
+  const L = LEVELS[level];
+  const n = L ? L.cups : 0;
+  if (state === 'lowering') {
+    const t = Math.min(1, (now - stateT) / 500);
+    cups.forEach(c => c.lift = 1 - t);
+    if (t >= 1) { state = 'shuffling'; curSwap = null; stateT = now + 300; }
+  } else if (state === 'shuffling') {
+    if (now < stateT) return;
+    if (!curSwap) {
+      if (!swapQueue.length) { state = 'guess'; return; }
+      const [sa, sb] = swapQueue.shift();
+      curSwap = { a: cupAtSlot(sa), b: cupAtSlot(sb), sa, sb, t0: now };
+    }
+    const t = Math.min(1, (now - curSwap.t0) / L.dur);
+    const e = t < .5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    const xa = slotX(curSwap.sa, n), xb = slotX(curSwap.sb, n);
+    const arc = Math.sin(Math.PI * e) * (40 + Math.abs(curSwap.sa - curSwap.sb) * 15);
+    const ca = cups[curSwap.a], cb = cups[curSwap.b];
+    ca.x = xa + (xb - xa) * e; ca.y = CUP_Y + arc;
+    cb.x = xb + (xa - xb) * e; cb.y = CUP_Y - arc;
+    if (t >= 1) {
+      ca.slot = curSwap.sb; cb.slot = curSwap.sa;
+      ca.y = cb.y = CUP_Y;
+      curSwap = null;
+      stateT = now + (level >= 3 ? 0 : 60);
+    }
+  } else if (state === 'reveal') {
+    const t = Math.min(1, (now - stateT) / 400);
+    cups[picked].lift = t;
+    if (!correct) cups[potatoCup].lift = Math.max(0, Math.min(1, (now - stateT - 600) / 400));
+  } else if (state === 'win') {
+    if (Math.random() < 0.08) explode(100 + Math.random() * (W - 200), 80 + Math.random() * 250);
+    particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.vy += 0.12; p.r += p.vr; p.life--; });
+    particles = particles.filter(p => p.life > 0 && p.y < H + 50);
+  }
+}
+
+function explode(x, y) {
+  const k = 14 + Math.floor(Math.random() * 10);
+  for (let i = 0; i < k; i++) {
+    const a = i / k * Math.PI * 2, sp = 3 + Math.random() * 4;
+    particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 1, r: Math.random() * 6, vr: (Math.random() - .5) * .3, s: .4 + Math.random() * .5, life: 120 + Math.random() * 60 });
+  }
+}
+
+function drawCups() {
+  // sort so the lower cup (front) draws last
+  const order = cups.map((c, i) => i).sort((a, b) => cups[a].y - cups[b].y);
+  // potato first (behind/under its cup)
+  const pc = cups[potatoCup];
+  if (state === 'intro' || state === 'reveal') drawWedge(pc.x, CUP_Y - 10, 1);
+  order.forEach(i => {
+    const c = cups[i];
+    const hover = state === 'guess' && Math.abs(mouse.x - c.x) < 65 && mouse.y > c.y - 130 && mouse.y < c.y + 15;
+    drawCup(c.x, c.y - c.lift * 140, i * 17 + 3, hover);
+  });
+}
+
+function draw(now) {
+  buttons = [];
+  drawBackground();
+  if (state === 'title') {
+    line([[180, 90], [780, 80], [790, 200], [170, 210]], '#ffffff', '#000', 4);
+    text('Wo ist die Kartoffel?', 480, 145, 54, '#ff0000');
+    drawCup(380, 420, 5, false);
+    drawWedge(560, 400, 1.6, -0.2);
+    text('5 Level. Finde die Kartoffel!', 480, 270, 26, '#000080');
+    addButton('SPIELEN', 480, 530, 240, 70, () => { level = 0; setupLevel(); });
+    return;
+  }
+  if (state === 'win') {
+    ctx.fillStyle = '#000040'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff';
+    for (let i = 0; i < 60; i++) ctx.fillRect((wob(i) + 1) * W / 2, (wob(i + 99) + 1) * H / 2, 3, 3);
+    particles.forEach(p => drawWedge(p.x, p.y, p.s, p.r));
+    text('GESCHAFFT!!!', 480, 230, 90, '#ffff00');
+    text('Du bist der Kartoffel-Meister!', 480, 320, 36, '#ff00ff');
+    addButton('Nochmal spielen', 480, 520, 320, 70, () => { particles = []; state = 'title'; });
+    return;
+  }
+  const L = LEVELS[level];
+  // HUD
+  line([[20, 20], [260, 18], [262, 70], [18, 72]], '#fff');
+  text(`Level ${level + 1} / 5`, 140, 45, 30, '#ff0000');
+  text(`${L.cups} Becher`, 140, 95, 22, '#000');
+
+  drawCups();
+
+  if (state === 'intro') {
+    text('Merk dir wo die Kartoffel ist!', 480, 150, 36, '#000080');
+    addButton('LOS!', 480, 530, 200, 64, startShuffle);
+  } else if (state === 'shuffling' || state === 'lowering') {
+    text('Aufpassen!!!', 480, 150, 40, '#ff0000');
+  } else if (state === 'guess') {
+    text('Wo ist die Kartoffel?? Klick auf einen Becher!', 480, 150, 32, '#000080');
+  } else if (state === 'reveal' && now - stateT > (correct ? 500 : 1100)) {
+    if (correct) {
+      text('RICHTIG! :-)', 480, 150, 56, '#00a000');
+      addButton(level === 4 ? 'Zum Finale!' : 'Nächstes Level', 480, 530, 300, 64, () => {
+        if (level === 4) { state = 'win'; particles = []; }
+        else { level++; setupLevel(); }
+      });
+    } else {
+      text('FALSCH! :-(', 480, 150, 56, '#ff0000');
+      addButton('Nochmal versuchen', 480, 530, 320, 64, setupLevel);
+    }
+  }
+}
+
+cv.addEventListener('mousemove', e => {
+  const r = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * W / r.width;
+  mouse.y = (e.clientY - r.top) * H / r.height;
+});
+cv.addEventListener('click', () => {
+  for (const b of buttons) {
+    if (mouse.x > b.x && mouse.x < b.x + b.w && mouse.y > b.y && mouse.y < b.y + b.h) { b.cb(); return; }
+  }
+  if (state === 'guess') {
+    const i = cups.findIndex(c => Math.abs(mouse.x - c.x) < 65 && mouse.y > c.y - 130 && mouse.y < c.y + 15);
+    if (i >= 0) { picked = i; correct = i === potatoCup; state = 'reveal'; stateT = performance.now(); }
+  }
+});
+
+function loop(now) { update(now); draw(now); requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
